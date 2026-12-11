@@ -9,11 +9,7 @@ version = "0.1.0"
 description = "Question answering over a scanned book using OCR, layout detection and RAG"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
-authors = [
-    { name = "Your Name" }
-]
 
-license = "MIT"
 
 dependencies = [
     "pymupdf",
