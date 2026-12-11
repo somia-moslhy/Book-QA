@@ -1,0 +1,47 @@
+# Python generated files
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+venv/
+
+# Package build artifacts
+*.egg-info/
+build/
+dist/
+
+# Testing and code quality
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Private book content
+/data/
+*.pdf
+
+# Generated AI artifacts
+/artifacts/
+/outputs/
+/runs/
+/models/
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.gguf
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# IDE settings
+.vscode/
+.idea/
+
+# Operating system files
+Thumbs.db
+.DS_Store
