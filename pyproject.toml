@@ -15,6 +15,7 @@ dependencies = [
     "pymupdf",
     "numpy",
     "pyyaml",
+    "pillow",
 ]
 
 [project.optional-dependencies]
