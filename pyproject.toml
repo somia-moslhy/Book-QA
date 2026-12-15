@@ -11,12 +11,16 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 
 
+
 dependencies = [
     "pymupdf",
     "numpy",
     "pyyaml",
     "pillow",
+    "opencv-python",
 ]
+
+
 
 [project.optional-dependencies]
 dev = [
