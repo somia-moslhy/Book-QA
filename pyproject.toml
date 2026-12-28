@@ -8,7 +8,7 @@ name = "bookqa"
 version = "0.1.0"
 description = "Question answering over a scanned book using OCR, layout detection and RAG"
 readme = "README.md"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.12,<3.14"
 
 
 
@@ -18,11 +18,19 @@ dependencies = [
     "pyyaml",
     "pillow",
     "opencv-python",
+    "langchain-text-splitters",
+    "langchain-huggingface",
+    "sentence-transformers",
+    "torch",
+    "langchain-chroma",
+    "langchain-core",
+    "langchain-ollama",
 ]
 
 
 
 [project.optional-dependencies]
+openai = ["langchain-openai"]
 dev = [
     "pytest",
     "ruff",

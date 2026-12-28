@@ -1,0 +1,3 @@
+collection_name: "bookqa_bge_small_recursive_v1"
+persist_directory: "data/vector_store"
+chunks_path: "data/processed/chunks_recursive.json"
