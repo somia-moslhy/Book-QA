@@ -1,0 +1,10 @@
+provider: ollama
+model: qwen3.5:2b
+temperature: 0.0
+base_url: null
+semantic_k: 8
+bm25_k: 8
+max_context_characters: 8000
+minimum_retrieval_results: 2
+min_semantic_relevance: 0.55
+min_bm25_query_coverage: 0.75
