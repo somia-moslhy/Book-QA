@@ -16,9 +16,21 @@ dependencies = [
     "numpy",
     "pyyaml",
     "pillow",
+    "streamlit",
+    "httpx",
+    "ollama",
+    "chromadb",
+    "langchain-text-splitters",
+    "langchain-huggingface",
+    "sentence-transformers",
+    "torch",
+    "langchain-chroma",
+    "langchain-core",
+    "langchain-ollama",
 ]
 
 [project.optional-dependencies]
+openai = ["langchain-openai"]
 dev = [
     "pytest",
     "ruff",
