@@ -476,7 +476,114 @@ index. Clear chat يحفظ الموارد المحلية؛ أما Reload local s
 تظهر الإجابة بزمن توليدها وبقائمة مختصرة لصفحات PDF الفعلية ذات citations الفريدة.
 تظل مطابقة أرقام الصفحات تحققاً مرجعياً فقط وليست تحققاً من factual support.
 
-## 19. ملفات الإعداد ومتغيرات البيئة
+## 19. FastAPI API وبنية Backend
+
+توجد حزمة API مستقلة في `src/bookqa/api/`؛ لا تستدعي Streamlit ولا تعيد تنفيذ
+منطق RAG:
+
+- `application.py` ينشئ FastAPI عبر `create_app` ويستخدم `lifespan` لتحميل
+  الموارد مرة واحدة لكل process.
+- `resources.py` يتحقق من Ollama والنموذج وChroma، ويحمل embedding محلياً فقط،
+  ثم يركب `HybridRetriever` و`BookQAPipeline` من الوحدات الموجودة.
+- `routes.py` يعرّف `GET /health` و`POST /api/v1/ask`، وينقل الاستدعاء blocking
+  إلى thread pool حتى لا يتوقف async event loop.
+- `schemas.py` يحدد Pydantic request/response models؛ لا يحتوي `retrieved_sources`
+  على نصوص chunks أو passages.
+- `auth.py` يحمي السؤال بـ `X-API-Key` ويستخدم
+  `hmac.compare_digest`. يظهر scheme في Swagger UI.
+- `config.py` يقرأ environment variables، و`limits.py` يحدد body/rate/
+  concurrency/time limits.
+- `main.py` يوفر ASGI entry point: `bookqa.api.main:app`.
+
+```mermaid
+flowchart TD
+    CLIENT["Remote Streamlit / API client"] --> TLS["HTTPS reverse proxy"]
+    TLS --> APP["FastAPI application"]
+    APP --> HEALTH["GET /health"]
+    APP --> ASK["POST /api/v1/ask"]
+    ASK --> KEY["X-API-Key + request limits"]
+    KEY --> PIPE["Existing BookQAPipeline"]
+    PIPE --> RETRIEVER["HybridRetriever: Chroma + BM25/RRF"]
+    RETRIEVER --> INDEX["Existing persistent Chroma index"]
+    PIPE --> LLM["Private Ollama: qwen3.5:2b"]
+    ASK --> RESPONSE["Answer + unique page citations + score metadata"]
+```
+
+يقوم `initialize_backend` بقراءة `configs/embedding.yaml`, `configs/index.yaml`,
+و`configs/rag.yaml` أثناء startup. يتحقق من collection الموجودة قبل ربطها،
+ولا يستدعي `index_chunks`. يستخدم `local_files_only=True` كي لا يحمل model
+weights تلقائياً. إن كانت الموارد غير جاهزة، يبقى السيرفر متاحاً للـ `/health`
+وتعود أسئلة API بـ `503`.
+
+## 20. عقود API والاستجابات
+
+| Endpoint | الحماية | النتيجة |
+|---|---|---|
+| `GET /health` | عام | حالات readiness فقط لـ authentication وOllama والنموذج وembeddings وChroma وpipeline؛ لا يعرض عنوان backend أو تفاصيل الأخطاء. |
+| `POST /api/v1/ask` | Header `X-API-Key` | إجابة grounded، citations، metadata للنتائج، refusal flag، وزمن المعالجة. |
+
+شكل السؤال:
+
+```json
+{"question": "What is the difference between RAG and fine-tuning?"}
+```
+
+شكل مختصر للاستجابة:
+
+```json
+{
+  "answer": "RAG retrieves external knowledge. Sources: page 341.",
+  "citations": [{"page_number": 341, "chunk_ids": ["page_0341_chunk_001"]}],
+  "retrieved_sources": [{
+    "chunk_id": "page_0341_chunk_001",
+    "page_number": 341,
+    "semantic_distance": 0.2,
+    "semantic_relevance": 0.8,
+    "bm25_score": null,
+    "bm25_query_coverage": null,
+    "rrf_score": 0.03,
+    "matched_by": ["semantic"]
+  }],
+  "refused": false,
+  "processing_time_ms": 1250.0
+}
+```
+
+تُجمع citations حسب رقم الصفحة مع إبقاء `chunk_ids` التي دعمت السياق. لا تُرسل
+صفحات الكتاب الخام ولا extracted passages ولا صور PDF. `refused` صحيح عندما لا
+تعيد الـ pipeline sources بسبب عدم كفاية نتائج retrieval. هذه page references
+ليست factual verifier.
+
+الأخطاء المتوقعة: `400` لـ `Content-Length` غير صالح، `413` لتجاوز حد body،
+`422` لسؤال أو JSON غير صالح، `401` لمفتاح طلب غائب/خاطئ،
+`429` للـ rate أو capacity limit، `503` للموارد غير الجاهزة، `502` لفشل inference،
+و`504` لانتهاء المهلة. لا يعيد API تفاصيل الاستثناءات الداخلية للعميل.
+Swagger UI متاح محلياً على `/docs`، ويعرض زر **Authorize** لمفتاح API.
+
+## 21. أمن API وإدارة الموارد
+
+- يجب وضع `BOOKQA_API_KEY` في environment الخاص بالخادم فقط. لا يُعاد المفتاح
+  عبر health أو responses ولا يُكتب في logs. يجب توليده عشوائياً وبطول لا يقل
+  عن 32 حرفاً.
+- يستخدم endpoint حماية ثابتة الوقت لمقارنة المفتاح. يطبق حد body bytes قبل
+  parsing وحد `max_question_chars` بعد schema validation، وحد requests بالدقيقة
+  لكل client، وعدداً أقصى
+  لـ inference jobs، وtimeout للانتظار وللتوليد.
+- `BookQAPipeline.answer` عملية blocking؛ تستخدم route `run_in_executor`.
+  عند انتهاء timeout يبقى semaphore محجوزاً حتى يكتمل thread فعلياً، منعاً
+  لتجاوز concurrency limit بسبب threads لا يمكن إيقافها.
+- لا يسجل مسار API السؤال أو النصوص المسترجعة؛ يسجل نوع الاستثناء ومواقع stack
+  دون رسالة الاستثناء أو قيم الطلب.
+- يجب تفعيل HTTPS في الإنتاج. لا تعرض Ollama على port `11434` أو ملفات Chroma
+  أو PDF مباشرة للإنترنت. لا يوجد route لتسليم صور المصادر في API العام.
+
+تظل embeddings وChroma والـ Ollama model موارد process طويلة العمر. شغل worker
+واحداً لكل GPU افتراضياً؛ تعدد Uvicorn workers يكرر الذاكرة والنموذج، كما أن
+rate limiter الحالي داخل process ولا يتشارك حالته بين instances.
+عند استخدام reverse proxy يجب إعداد قائمة trusted proxy IPs في Uvicorn بدقة؛
+لا تثق في `X-Forwarded-For` من مصادر عامة مباشرة.
+
+## 22. ملفات الإعداد ومتغيرات البيئة
 
 | الملف | الاستخدام |
 |---|---|
@@ -484,11 +591,38 @@ index. Clear chat يحفظ الموارد المحلية؛ أما Reload local s
 | `configs/index.yaml` | Chroma collection وpaths لـ vector storage وchunk JSON |
 | `configs/rag.yaml` | provider/model، temperature، top-k، context limit، relevance thresholds |
 | `configs/default.yaml` | فارغ في checkout الحالي ولا يقرأه مسار التطبيق |
+| `.env.example` | أسماء إعدادات API وvalues توضيحية؛ لا يحتوي secrets ولا يُحمّل تلقائياً |
 
-لا يوجد `.env` loader أو إعداد مركزي مستخدم من `src/bookqa/config.py`؛ الملف
-الأخير فارغ. يعتمد app على YAML. متغير `OPENAI_API_KEY` يستخدم فقط عند اختيار
-OpenAI عبر backend/CLI، وليس بواسطة Streamlit الافتراضي. يستخدم Ollama عنوانه
-المحلي الافتراضي عندما تكون `base_url: null`.
+يقرأ `APISettings.from_env` متغيرات API مباشرةً من environment ولا يستخدم dotenv:
+
+| المتغير | الافتراضي |
+|---|---|
+| `BOOKQA_API_KEY` | مطلوب لوضع الخدمة في readiness؛ غيابه يجعل auth غير جاهز. |
+| `BOOKQA_PROJECT_ROOT` | جذر المشروع الذي يحتوي `configs/` والفهرس الموجود. |
+| `BOOKQA_OLLAMA_BASE_URL` | override؛ وإلا `base_url` في YAML أو `127.0.0.1:11434`. |
+| `BOOKQA_OLLAMA_MODEL` | override؛ وإلا `qwen3.5:2b` من إعداد RAG. |
+| `BOOKQA_EMBEDDING_DEVICE` | override اختياري لجهاز embedding. |
+| `BOOKQA_MAX_QUESTION_CHARS` | `2000`، بحد أقصى مطلق `5000`. |
+| `BOOKQA_MAX_REQUEST_BODY_BYTES` | `32768`. |
+| `BOOKQA_MAX_REQUESTS_PER_MINUTE` | `30` لكل client في process واحد. |
+| `BOOKQA_MAX_CONCURRENT_REQUESTS` | `1`. |
+| `BOOKQA_INFERENCE_TIMEOUT_SECONDS` | `120`. |
+| `BOOKQA_QUEUE_TIMEOUT_SECONDS` | `5`. |
+
+يستخدم Streamlit وCLI YAML الحالي، و`OPENAI_API_KEY` يبقى خاصاً باختيار OpenAI
+في CLI فقط. API الجديد يفرض `provider=ollama` ولا يستخدم API مدفوعاً.
+
+تشغيل server محلياً من PowerShell بعد تفعيل البيئة وتثبيت المشروع:
+
+```powershell
+$env:BOOKQA_API_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
+$env:BOOKQA_PROJECT_ROOT = "$PWD"
+$env:BOOKQA_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+uvicorn bookqa.api.main:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+يمكن التحقق من `/health` ثم تجربة endpoint في `http://127.0.0.1:8000/docs`.
+لا تتطلب هذه الأوامر إعادة بناء vector index.
 
 يوجد في metadata الخاص بالمشروع في `pyproject.toml` وصف قديم يذكر OCR؛ هذا الوصف
 لا يعكس التنفيذ الحالي، إذ لا يوجد OCR في مسار التطبيق.
@@ -496,7 +630,7 @@ OpenAI عبر backend/CLI، وليس بواسطة Streamlit الافتراضي. 
 يستبعد `.gitignore` مجلد `data/` وملفات PDF و`.env` ومخرجات النماذج. لذلك يجب
 توفير الكتاب والـ generated index محلياً بدلاً من توقع وجودها في Git.
 
-## 20. الاختبارات وRuff
+## 23. الاختبارات وRuff
 
 اختبارات `pytest` الحالية تستخدم ملفات PDF اصطناعية وfake retrievers/chat models
 بدلاً من إجراء API calls. تغطي:
@@ -510,12 +644,14 @@ OpenAI عبر backend/CLI، وليس بواسطة Streamlit الافتراضي. 
 - `test_llm.py`: اختيار Ollama/OpenAI وأخطاء provider/dependency باستخدام mocks.
 - `test_ui_service.py`: استخراج page references ومقارنتها بصفحات السياق وفصل
   retrieved pages عن context pages.
+- `test_api.py`: health/readiness، startup مرة واحدة، schemas، API key،
+  refusal، أخطاء backend، input/body/rate limits، timeout، وغياب passages.
 
 لا توجد في مجموعة الاختبارات الحالية benchmark آلي لجودة إجابات LLM أو factual
 entailment. يطبق Ruff قواعد `E`, `F`, `I`, `UP`, `B` مع `line-length=100` و
 target `py312` كما في `pyproject.toml`.
 
-## 21. مسار التنفيذ الكامل
+## 24. مسار التنفيذ الكامل
 
 ```mermaid
 sequenceDiagram
@@ -546,7 +682,7 @@ sequenceDiagram
     UI-->>User: Answer, page references, scores, optional page image
 ```
 
-## 22. القيود الحالية والتطوير المستقبلي
+## 25. القيود الحالية والتطوير المستقبلي
 
 ### غير مطبق حالياً
 
@@ -559,6 +695,9 @@ sequenceDiagram
 - Langfuse tracing/observability.
 - Retrieval benchmark أو answer quality evaluation.
 - Factual citation verifier؛ المتاح page-number matching فقط.
+- نشر Vast.ai أو إعداد Streamlit Community Cloud remote client غير منفذ.
+- Rate limiting في API محلي لكل process؛ لا يوجد store موزع أو token rotation.
+- HTTPS/reverse proxy/firewall وpersistent volume يجب ضبطها في البنية المستهدفة.
 
 ### تحسينات مستقبلية مقترحة
 
@@ -569,13 +708,15 @@ citation support قبل اعتماد threshold بدلاً من اعتبار scor
 يمكن استخدام Langfuse للملاحظة التشغيلية، وAgentic capabilities فقط إذا احتاجت
 حالات الاستخدام فعلاً إلى تخطيط أو أدوات متعددة.
 
-## 23. الخلاصة
+## 26. الخلاصة
 
 يجمع BookQA مكونات قابلة للفهم والصيانة لبناء مسار RAG محلي: النص المستخرج
 وmetadata يحافظان على مرجع الصفحة؛ Embeddings وChroma يقدمان semantic retrieval؛
 BM25 يحسن مطابقة المصطلحات؛ وRRF يدمج الترتيبين قبل بناء سياق محدود وإرساله إلى
 Ollama. يوفر Streamlit طبقة استخدام تعرض النتائج ومصادر الصفحات دون إعادة تنفيذ
-منطق الاسترجاع أو الادعاء بأن citation matching تحقق factual.
+منطق الاسترجاع أو الادعاء بأن citation matching تحقق factual. يضيف FastAPI
+واجهة remote محمية لإعادة استخدام الـ pipeline نفسها، مع إبقاء Ollama وChroma
+داخل الشبكة الخاصة وعدم كشف نصوص المقاطع المسترجعة.
 
 تصلح هذه البنية كنموذج أكاديمي للوصول إلى المعرفة داخل كتاب تقني، مع إبقاء
 المحتوى والنموذج محليين. لكن التوسع إلى صور وجداول أو استخدام أعلى المخاطر

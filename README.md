@@ -109,7 +109,9 @@ retrieval path: embedded images and diagram content are not currently indexed.
 | Reciprocal Rank Fusion | Combines semantic and BM25 result ranks |
 | Ollama / `langchain-ollama` | Local chat model integration |
 | Streamlit | Chat interface and source/retrieval presentation |
-| Pytest | Unit tests for rendering, chunking, retrieval, pipeline, providers, and UI service |
+| FastAPI / Uvicorn | Authenticated HTTP API and ASGI server |
+| Pydantic | API request and response validation |
+| Pytest | Unit tests for ingestion, retrieval, pipeline, UI service, and API |
 | Ruff | Linting and formatting |
 
 OpenCV is not used or declared as a project dependency in the current implementation.
@@ -125,6 +127,7 @@ OpenCV is not used or declared as a project dependency in the current implementa
 │   ├── rag.yaml                    # LLM and retrieval/context settings
 │   └── default.yaml                # Currently empty; not consumed by the app
 ├── data/                           # Local PDF, extracted text, chunks, vector index
+├── .env.example                    # Documented API environment variables; not loaded automatically
 ├── docs/
 │   ├── architecture.md             # Currently empty
 │   ├── decisions/0001-ocr-engine.md # Decision record stub; OCR is not implemented
@@ -143,7 +146,8 @@ OpenCV is not used or declared as a project dependency in the current implementa
 │   ├── indexing/                   # Chunking, embeddings, and Chroma setup
 │   ├── retrieval/                  # Semantic search and hybrid BM25/RRF
 │   ├── rag/                        # Context, prompt, LLM factory, and pipeline
-│   └── ui/                         # UI-facing answer preparation and resource loading
+│   ├── ui/                         # UI-facing answer preparation and resource loading
+│   └── api/                        # FastAPI routes, schemas, auth, settings, and startup
 └── tests/                          # Focused unit tests
 ```
 
@@ -216,6 +220,94 @@ python scripts/build_index.py
 ```
 
 The Streamlit application itself does not perform extraction, chunking, or index building.
+
+## FastAPI Backend
+
+The API is a separate public-client interface over the existing `BookQAPipeline`. It
+initializes the embedding model, existing Chroma collection, hybrid retriever, and local
+Ollama chat model once during FastAPI lifespan. It does not rebuild the index, pull model
+weights, or call a hosted LLM provider.
+
+```mermaid
+flowchart LR
+    CLIENT["Remote Streamlit client"] --> HTTPS["HTTPS reverse proxy / TLS"]
+    HTTPS --> API["FastAPI: /health and /api/v1/ask"]
+    API --> AUTH["API-key authentication + limits"]
+    AUTH --> PIPE["Existing BookQAPipeline"]
+    PIPE --> RETRIEVER["HybridRetriever: Chroma + BM25/RRF"]
+    RETRIEVER --> INDEX["Persistent Chroma index"]
+    PIPE --> OLLAMA["Private Ollama: qwen3.5:2b"]
+```
+
+### Endpoints
+
+| Method and path | Authentication | Purpose |
+|---|---|---|
+| `GET /health` | Public | Readiness states for authentication, Ollama, model, embeddings, Chroma, and pipeline. Does not return backend addresses or exception details. |
+| `POST /api/v1/ask` | `X-API-Key` header | Return a grounded answer, unique page citations, retrieval scores/IDs, refusal flag, and processing time. |
+
+Example request:
+
+```json
+{"question": "What is the difference between RAG and fine-tuning?"}
+```
+
+The response includes `answer`, `citations` (`page_number` and `chunk_ids`), and
+`retrieved_sources` (page/chunk IDs and separate retrieval scores), plus `refused` and
+`processing_time_ms`. It never returns retrieved chunk text or PDF images. Page citations
+are source references, not an independent factual-verification result. Input validation
+returns `422`; authentication failures return `401`; overloaded requests return `429`;
+unavailable resources return `503`; inference timeout returns `504`.
+
+### API configuration and local launch
+
+Copy `.env.example` values into the process environment or configure them through the
+deployment platform. The API reads environment variables directly; it does not load `.env`
+files. Generate a unique secret of at least 32 characters and never commit it:
+
+```powershell
+$env:BOOKQA_API_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
+$env:BOOKQA_PROJECT_ROOT = "$PWD"
+$env:BOOKQA_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+uvicorn bookqa.api.main:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+Open Swagger UI at `http://127.0.0.1:8000/docs`; use its **Authorize** control to provide
+the `X-API-Key`. The public readiness probe is `http://127.0.0.1:8000/health`.
+
+| Environment variable | Default / behavior |
+|---|---|
+| `BOOKQA_API_KEY` | Required for readiness and answering; at least 32 characters. |
+| `BOOKQA_PROJECT_ROOT` | Repository root containing `configs/` and the existing `data/` index. |
+| `BOOKQA_OLLAMA_BASE_URL` | Overrides `configs/rag.yaml`; otherwise uses its URL or `http://127.0.0.1:11434`. |
+| `BOOKQA_OLLAMA_MODEL` | Overrides the configured model; defaults to `qwen3.5:2b`. |
+| `BOOKQA_EMBEDDING_DEVICE` | Optional override of the embedding device in `configs/embedding.yaml`. |
+| `BOOKQA_MAX_QUESTION_CHARS` | Maximum question length; default `2000`, absolute maximum `5000`. |
+| `BOOKQA_MAX_REQUEST_BODY_BYTES` | Maximum JSON request body; default `32768`. |
+| `BOOKQA_MAX_REQUESTS_PER_MINUTE` | Per-client, per-process rate limit; default `30`. |
+| `BOOKQA_MAX_CONCURRENT_REQUESTS` | Maximum active inference jobs per worker; default `1`. |
+| `BOOKQA_INFERENCE_TIMEOUT_SECONDS` | Inference deadline; default `120`. |
+| `BOOKQA_QUEUE_TIMEOUT_SECONDS` | Maximum wait for an inference slot; default `5`. |
+
+### Public deployment requirements and limitations
+
+- Terminate **HTTPS** in a trusted reverse proxy or managed load balancer. Never send the
+  API key over plain HTTP on a public network.
+- Expose only the HTTPS API entry point. Keep Ollama's `11434` port, Chroma files, SSH,
+  and model-management interfaces private; do not add public routes for PDF pages.
+- Run one Uvicorn worker per GPU process by default. Each worker loads its own model and
+  maintains its own rate limiter; multiple workers duplicate GPU memory and do not share
+  rate-limit state.
+- The built-in rate limiter is in-memory and per-process, not distributed. A multi-instance
+  deployment needs a trusted proxy and shared rate-limit coordination. Configure Uvicorn
+  to trust forwarded client IPs only from the actual proxy; never trust arbitrary
+  `X-Forwarded-For` values.
+- Vast.ai deployment is not performed by this repository change. The operator must
+  provision GPU capacity, install Ollama and `qwen3.5:2b`, place the embedding model and
+  existing Chroma/chunk files on persistent storage, configure secrets, and firewall
+  internal service ports.
+- Streamlit-to-API remote wiring, deployment automation, secret rotation, distributed
+  rate limiting, and operational monitoring remain future work.
 
 Run tests and code-quality checks:
 
